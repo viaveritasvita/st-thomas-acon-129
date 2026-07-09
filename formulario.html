@@ -356,7 +356,7 @@ footer { background: var(--crimson-mid); border-top: 1px solid var(--gold-dark);
         <img id="sigPreview" alt="Prévia da assinatura">
       </div>
       <button type="button" class="sig-remove" id="sigRemoveBtn" onclick="removerSig()">✕ Remover assinatura</button>
-      <span class="field-hint">Assine em papel branco, com caneta azul ou preta. Formatos: JPG, PNG, HEIC. Máx. recomendado: 5 MB.</span>
+      <span class="field-hint">Assine em papel branco, com caneta azul ou preta. Prefira <strong>JPG ou PNG</strong> — se a foto der erro, use o botão “Tirar foto”. (Arquivos HEIC podem não abrir em alguns computadores.)</span>
     </div>
   </div>
 
@@ -431,7 +431,7 @@ function confirmarPreenchimento(sim){
     raisedLodge:res.raisedLodge, lodgeNo:res.lodgeNo, lodgeConst:res.lodgeConst,
     exaltedChapter:res.exaltedChapter, chapterNo:res.chapterNo, chapterDate:res.chapterDate, chapterConst:res.chapterConst};
   var n=0; for(var k in mapa){ if(_preencherSe(k,mapa[k])) n++; }
-  msg.innerHTML='<strong style="color:#1A5C2A">✓ Dados preenchidos ('+n+' campos destacados).</strong> Confira, ajuste o que mudou e complete o que falta: Nomen, datas de Elevação/Exaltação/Instalação, CIM/SAR/GPB e a assinatura.';
+  msg.innerHTML='<strong style="color:#1A5C2A">✓ Dados preenchidos ('+n+' campos destacados).</strong> Confira, ajuste o que mudou e complete o que falta: Nomen, a data de Elevação na Loja (a base só tem a iniciação), os dados de Instalação na Preceptoria, CIM/SAR/GPB e a assinatura.';
 }
 /* === / Busca automática === */
 // ─────────────────────────────────────────────────────────────────────────────────
@@ -453,6 +453,36 @@ function mostrarPreviewSig(dataUrl) {
   document.getElementById('sigBtnGroup').style.display = 'none';
 }
 
+// Limite de segurança do payload: acima de ~700 KB em base64 o Apps Script
+// rejeita o POST ANTES de executar (sem gravar, sem email e sem erro visível).
+var MAX_SIG_B64 = 950000;
+
+// Comprime a imagem no canvas reduzindo qualidade progressivamente até caber no limite.
+function comprimirAssinatura(img) {
+  var maxLado = 1200, w = img.width, h = img.height;
+  if (w > maxLado || h > maxLado) {
+    if (w >= h) { h = Math.round(h * maxLado / w); w = maxLado; }
+    else { w = Math.round(w * maxLado / h); h = maxLado; }
+  }
+  var canvas = document.createElement('canvas');
+  canvas.width = w; canvas.height = h;
+  var ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#FFFFFF'; ctx.fillRect(0, 0, w, h);
+  ctx.drawImage(img, 0, 0, w, h);
+  var qualidades = [0.72, 0.6, 0.5, 0.42, 0.35, 0.28];
+  var out = null;
+  for (var i = 0; i < qualidades.length; i++) {
+    out = canvas.toDataURL('image/jpeg', qualidades[i]);
+    if (out.length <= MAX_SIG_B64) return out;
+  }
+  return out; // devolve o menor que conseguiu (o guard no envio ainda valida)
+}
+
+function erroAssinatura(html) {
+  var em = document.getElementById('errorMsg');
+  if (em) { em.innerHTML = html; em.style.display = 'block'; em.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
+}
+
 function previewSig(event) {
   var file = event.target.files[0];
   if (!file) return;
@@ -462,20 +492,22 @@ function previewSig(event) {
   reader.onload = function(e) {
     var img = new Image();
     img.onload = function() {
-      var maxLado = 1600, w = img.width, h = img.height;
-      if (w > maxLado || h > maxLado) {
-        if (w >= h) { h = Math.round(h * maxLado / w); w = maxLado; }
-        else { w = Math.round(w * maxLado / h); h = maxLado; }
+      var out = null;
+      try { out = comprimirAssinatura(img); } catch (err) { out = null; }
+      // NUNCA cair para a imagem original sem compressão (era a causa da falha silenciosa).
+      if (!out || out.length > MAX_SIG_B64) {
+        removerSig();
+        erroAssinatura('<strong>Imagem muito grande.</strong><br>Use o botão <strong>“Câmera”</strong> para fotografar a assinatura, ou envie uma foto menor (JPG/PNG).');
+        return;
       }
-      var canvas = document.createElement('canvas');
-      canvas.width = w; canvas.height = h;
-      var ctx = canvas.getContext('2d');
-      ctx.fillStyle = '#FFFFFF'; ctx.fillRect(0, 0, w, h);
-      ctx.drawImage(img, 0, 0, w, h);
-      try { mostrarPreviewSig(canvas.toDataURL('image/jpeg', 0.9)); }
-      catch (err) { sigMimeType = file.type || 'image/jpeg'; sigFileName = file.name || 'assinatura'; mostrarPreviewSig(e.target.result); }
+      var em = document.getElementById('errorMsg'); if (em) em.style.display = 'none';
+      mostrarPreviewSig(out);
     };
-    img.onerror = function() { sigMimeType = file.type || 'image/jpeg'; sigFileName = file.name || 'assinatura'; mostrarPreviewSig(e.target.result); };
+    img.onerror = function() {
+      // Formatos que o navegador não decodifica (ex.: HEIC do iPhone) — não enviar o original.
+      removerSig();
+      erroAssinatura('<strong>Formato de imagem não suportado.</strong><br>Use o botão <strong>“Câmera”</strong> para fotografar a assinatura, ou envie um arquivo <strong>JPG</strong> ou <strong>PNG</strong>.');
+    };
     img.src = e.target.result;
   };
   reader.readAsDataURL(file);
@@ -517,6 +549,15 @@ async function enviarFormulario(e) {
     data.signatureBase64   = sigBase64;   // o Apps Script salva no Drive e grava o link
     data.signatureFileName = sigFileName;
     data.signatureMimeType = sigMimeType;
+  }
+
+  // Trava final: nunca enviar payload grande demais (o servidor rejeita em silêncio).
+  if (data.signatureBase64 && data.signatureBase64.length > MAX_SIG_B64) {
+    errorMsg.innerHTML = '<strong>A assinatura está muito grande para enviar.</strong><br>Toque em “Remover”, refaça pelo botão <strong>“Câmera”</strong> (foto menor) e envie novamente.';
+    errorMsg.style.display = 'block';
+    btn.disabled = false; btn.textContent = 'Enviar Candidatura';
+    errorMsg.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    return;
   }
 
   if (!APPS_SCRIPT_URL) {
